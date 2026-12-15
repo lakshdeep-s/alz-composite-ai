@@ -39,12 +39,12 @@ class FoldData:
     feature_names: tuple[str, ...]
 
     # Training arrays (all visits of train subjects)
-    X_train: np.ndarray          # shape (N_train, 8)
-    t_train: np.ndarray          # shape (N_train, 1) — years since Visit 1
-    y_train: np.ndarray          # shape (N_train, 2) — [V, C], NaNs replaced with 0.0
-    y_mask_train: np.ndarray     # shape (N_train, 2) — 1.0 if observed, 0.0 if missing
-    v0_train: np.ndarray         # shape (N_train, 1) — baseline nWBV
-    c0_train: np.ndarray         # shape (N_train, 1) — baseline MMSE / 30
+    X_train: np.ndarray  # shape (N_train, 8)
+    t_train: np.ndarray  # shape (N_train, 1) — years since Visit 1
+    y_train: np.ndarray  # shape (N_train, 2) — [V, C], NaNs replaced with 0.0
+    y_mask_train: np.ndarray  # shape (N_train, 2) — 1.0 if observed, 0.0 if missing
+    v0_train: np.ndarray  # shape (N_train, 1) — baseline nWBV
+    c0_train: np.ndarray  # shape (N_train, 1) — baseline MMSE / 30
     train_subject_ids: np.ndarray
     train_groups: np.ndarray
 
@@ -111,7 +111,12 @@ def load_and_clean_oasis(csv_path: str | Path) -> pd.DataFrame:
     )
 
     # Verify baseline targets (V_0, C_0) are never missing
-    if baseline[["V_0", "C_0", "Age_0", "EDUC_0", "eTIV_0", "ASF_0"]].isna().any().any():
+    if (
+        baseline[["V_0", "C_0", "Age_0", "EDUC_0", "eTIV_0", "ASF_0"]]
+        .isna()
+        .any()
+        .any()
+    ):
         raise ValueError("Unexpected missing values in Visit 1 baseline features.")
 
     df = df.merge(baseline, on="Subject ID", how="left", validate="many_to_one")
@@ -210,8 +215,17 @@ def prepare_fold_data(
     train_baseline_cov = train_df.loc[train_df["Visit"] == 1, list(SCALED_COVARIATES)]
     scaler.fit(train_baseline_cov.to_numpy(dtype=np.float64))
 
-    def _build_arrays(subset: pd.DataFrame) -> tuple[
-        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    def _build_arrays(
+        subset: pd.DataFrame,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
     ]:
         scaled_part = scaler.transform(
             subset[list(SCALED_COVARIATES)].to_numpy(dtype=np.float64)
@@ -282,9 +296,13 @@ def main() -> None:
     df.to_csv(clean_csv, index=False)
 
     splits_path = processed_dir / "splits.json"
-    splits = create_subject_splits(df, n_splits=5, random_state=42, save_path=splits_path)
+    splits = create_subject_splits(
+        df, n_splits=5, random_state=42, save_path=splits_path
+    )
 
-    print(f"Loaded & cleaned {len(df)} visits across {df['Subject ID'].nunique()} unique subjects.")
+    print(
+        f"Loaded & cleaned {len(df)} visits across {df['Subject ID'].nunique()} unique subjects."
+    )
     print(f"Saved cleaned table -> {clean_csv}")
     print(f"Saved 5-fold subject splits -> {splits_path}\n")
 
