@@ -1,0 +1,216 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.6cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{setspace}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\onehalfspacing
+\setlength{\parskip}{0.55em}
+\setlength{\parindent}{0pt}
+
+\definecolor{accent}{RGB}{31, 90, 145}
+\definecolor{muted}{RGB}{90, 100, 115}
+
+\emergencystretch=1.5em
+
+% Renders figures/<name>.png when available locally; falls back cleanly to a reserved frame otherwise
+\newcommand{\reportfigure}[1]{%
+    \IfFileExists{#1.png}{%
+        \includegraphics[width=0.95\textwidth]{#1.png}%
+    }{%
+        \fbox{\parbox[c][2.4cm][c]{0.92\textwidth}{\centering\small\textcolor{muted}{\texttt{\detokenize{#1.png}}}}}%
+    }%
+}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accent,
+    citecolor=accent,
+    urlcolor=accent
+}
+
+\title{\textbf{Coupled Nonlinear ODE and Physics-Informed Modeling of Longitudinal Alzheimer's Progression on OASIS-2}}
+\author{Lakshdeep Singh \\ \small Independent Research Project (\texttt{alz-composite-ai}) --- Portfolio Technical Report}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Static visit-level classifiers trained on longitudinal clinical cohorts risk patient-level data leakage and fail to capture continuous disease dynamics. In this technical report, we audit and upgrade our prior published IEEE OASIS-2 Alzheimer's classification pipeline into a leakage-free, continuous-time dynamical benchmark. First, we enforce strict subject-level stratified 5-fold cross-validation, remove Clinical Dementia Rating (\texttt{CDR}) target leakage, restore continuous \texttt{MR Delay} timestamps, and apply training-fold-only imputation and scaling across all 373 sessions (150 unique subjects). Second, we formulate a coupled bilinear ODE system linking normalized whole-brain volume $V(t)$ (\texttt{nWBV}) and normalized cognition $C(t)$ (\texttt{MMSE}/30), and implement Explicit Euler and 4th-Order Runge--Kutta (RK4) integrators from scratch in NumPy, empirically verifying global convergence orders of $0.975$ and $4.054$ respectively (16/16 passing unit tests). Third, we compare a Pure ODE baseline (Model 1) against an unconstrained PyTorch Black-Box MLP (Model 2, $\lambda_{\mathrm{ODE}}=0$) and a Composite Physics-Informed Neural Network (Model 3, $\lambda_{\mathrm{ODE}}=5.0$) equipped with hard initial-condition anchoring and a patient-specific rate head. On unseen test subjects, the Composite PINN reduces overall \texttt{MMSE} MAE by $17.9\%$ relative to the Black-Box MLP ($1.59$ vs.\ $1.94$ pts, paired $t$-test $p=0.0290$), cuts $30\%$ low-data \texttt{MMSE} MAE by $32.1\%$ ($1.63$ vs.\ $2.40$ pts), improves minority \textit{Converted} subgroup MAE by $16.1\%$ ($1.59$ vs.\ $1.89$ pts), and lowers biologically implausible brain-regrowth violations from $66.0\%$ to $47.3\%$. We conclude by analyzing key failure modes, parameter identifiability limits, and extensions toward stochastic modeling.
+\end{abstract}
+
+\section{Introduction and Data Hygiene Audit}
+Our earlier third-year IEEE study benchmarked multiclass classifiers (\textit{Nondemented}, \textit{Demented}, and \textit{Converted}) on the Open Access Series of Imaging Studies (OASIS-2) longitudinal dataset (Marcus et al., 2010), which contains 373 MRI sessions across 150 right-handed adults aged 60--96. While that framework emphasized interpretable two-tier feature selection and SHAP attribution, a subsequent methodological audit identified four gaps that inflate static performance estimates and limit clinical realism: (i) visit-level splitting allows the same patient to appear in both training and test folds, (ii) including \texttt{CDR} as an input leaks the diagnostic target, (iii) dropping \texttt{MR Delay} collapses multi-year trajectories into independent snapshots, and (iv) class-wise median imputation of socioeconomic status (\texttt{SES}) uses global label information.
+
+In \texttt{data\_prep.py}, we eliminate each issue before modeling. Table~\ref{tab:hygiene} summarizes the exact transition from the original static pipeline to the current continuous-time protocol. Every fold contains 120 training subjects and 30 unseen test subjects (stratified by diagnostic group so \textit{Converted} patients appear in all five folds: 2 in Fold 0 and 3 in Folds 1--4). Continuous time is anchored at Visit 1 ($t = 0$) as $t = \mathrm{MR\ Delay} / 365.25$ years. All static baseline covariates (\texttt{Age\_0}, \texttt{EDUC\_0}, \texttt{SES\_0}, \texttt{eTIV\_0}, \texttt{ASF\_0}) are standardized via \texttt{StandardScaler} fit exclusively on unique training subjects per fold, while \texttt{sex\_male}, $V_0$, and $C_0$ remain unscaled in $[0,1]$. Missing follow-up \texttt{MMSE} scores are handled through explicit binary observation masks so unobserved targets contribute zero gradient.
+
+\begin{table}[ht]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\caption{Methodological audit comparing the prior IEEE classification pipeline against the upgraded \texttt{alz-composite-ai} benchmark.}
+\label{tab:hygiene}
+\vspace{0.3em}
+\begin{tabularx}{\textwidth}{@{}p{3.4cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Pipeline Dimension} & \textbf{Prior IEEE Paper (Static)} & \textbf{Upgraded Benchmark} (\texttt{alz-composite-ai}) \\ \midrule
+Splitting strategy & Visit-level stratified split & Subject-level 5-fold \texttt{StratifiedKFold} (zero overlap) \\
+Target leakage control & \texttt{CDR} included as input feature & \texttt{CDR}, \texttt{Group}, \texttt{MRI ID}, \texttt{Hand} strictly excluded \\
+Temporal axis & \texttt{MR Delay} dropped & Continuous $t = \mathrm{MR\ Delay} / 365.25$ yr (Visit 1 at $t=0$) \\
+Missing \texttt{SES} imputation & Global intra-class median & Training-fold baseline median only ($2.0$ across folds) \\
+Missing \texttt{MMSE} targets & Not explicitly masked & Binary mask (\texttt{mmse\_mask}); zero gradient on NaN \\
+Validation target & Diagnostic class label & Continuous unseen trajectories $V(t)$ and $C(t)$ \\ \bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Mechanistic Core: Coupled Nonlinear ODE System}
+To establish a transparent biological baseline (\texttt{ode\_models.py}), we model normalized whole-brain volume $V(t)$ (\texttt{nWBV}) and normalized cognitive score $C(t)$ (\texttt{MMSE}/30) as a one-way coupled, bilinear ODE system with non-negativity clamps:
+\begin{align}
+    \frac{dV}{dt} &= -k_v \max\!\big(V(t) - V_{\min},\; 0\big), & V(0) &= V_0, \label{eq:ode_v} \\
+    \frac{dC}{dt} &= -k_c \max\!\big(V_0 - V(t),\; 0\big)\max\!\big(C(t),\; 0\big), & C(0) &= C_0, \label{eq:ode_c}
+\end{align}
+where $k_v > 0$ ($\mathrm{yr}^{-1}$) governs exponential brain atrophy toward a theoretical asymptotic floor $V_{\min}$, and $k_c > 0$ ($\mathrm{yr}^{-1}$) controls cognitive sensitivity to accumulated volume loss $\Delta V(t) = V_0 - V(t)$. Scaling \texttt{MMSE} from $[0,30]$ to $[0,1]$ places both state variables on comparable magnitudes so cognitive squared residuals do not dominate optimization gradients by $30^2 = 900\times$.
+
+\paragraph{Analytical Properties and Identifiability.}
+Because coupling is triangular ($V$ drives $C$ with no feedback from $C$ to $V$), Equations~\eqref{eq:ode_v}--\eqref{eq:ode_c} admit exact closed-form solutions:
+\begin{align}
+    V(t) &= V_{\min} + (V_0 - V_{\min})e^{-k_v t}, \\
+    C(t) &= C_0 \exp\!\left[-k_c(V_0 - V_{\min})\left(t - \frac{1 - e^{-k_v t}}{k_v}\right)\right].
+\end{align}
+Over OASIS-2's short 0--5 year follow-up window ($k_v t \ll 1$), Maclaurin expansion shows that $V(t)$ behaves nearly linearly, $V(t) \approx V_0 - k_v(V_0 - V_{\min})t$, whereas $C(t)$ leaves $t=0$ horizontally ($C'(0)=0$) and bends downward quadratically in the exponent, $C(t) \approx C_0 \exp(-\tfrac{1}{2}At^2)$ with $A = k_c k_v (V_0 - V_{\min})$. In our global Pure ODE fit via bounded nonlinear least squares (\texttt{scipy.optimize.least\_squares}, \texttt{trf} method, $V_{\min} \in [0.40, 0.63]$), the 2--5 year horizon cannot separate $k_v$ from $V_{\min}$, causing the optimizer to hit the lower bound $V_{\min} = 0.40$ consistently across folds. We therefore fix $V_{\min} = 0.40$ (strictly below OASIS-2's lowest observed \texttt{nWBV} $\approx 0.64$) inside the Composite PINN to break parameter collinearity.
+
+\section{Numerical Solvers and Verification}
+Real-world extensions with feedback loops or additional biomarkers rarely permit closed-form integration. In \texttt{solvers.py}, we implement both \textbf{Explicit Euler} ($y_{n+1} = y_n + \Delta t\,f(t_n, y_n)$, local error $O(\Delta t^2)$, global error $O(\Delta t)$) and \textbf{4th-Order Runge--Kutta (RK4)} ($y_{n+1} = y_n + \tfrac{\Delta t}{6}(k_1 + 2k_2 + 2k_3 + k_4)$, local error $O(\Delta t^5)$, global error $O(\Delta t^4)$) from scratch in NumPy. Both integrators are validated against exact analytical decay and \texttt{scipy.integrate.solve\_ivp} (including stiff implicit \texttt{Radau}/\texttt{BDF} solvers) in our 16-test \texttt{pytest} suite (all 16 tests passed in 6.41\,s).
+
+\paragraph{Convergence and Stability Check.}
+Figure~\ref{fig:solvers} compares the empirical convergence orders against theory and illustrates Explicit Euler divergence beyond the Dahlquist stability bound ($\Delta t > 2/\lambda$) on a stiff synthetic test case ($dy/dt = -12y$).
+\begin{figure}[htbp]
+\centering
+\vspace{0.5em}
+\reportfigure{figures/fig1_solver_verification}
+\caption{Verification of custom NumPy ODE integrators: (A) log-log step-size convergence showing Explicit Euler slope $= 0.98$ and Custom RK4 slope $= 4.05$, and (B) synthetic Dahlquist stability test ($dy/dt = -12y$, $\Delta t = 0.18 > 2/\lambda$) where Euler diverges while RK4 and SciPy Radau remain bounded.}
+\label{fig:solvers}
+\vspace{0.5em}
+\end{figure}
+
+\section{Composite AI Architecture and Benchmark Results}
+In \texttt{pinn\_model.py}, we implement a shared PyTorch architecture (\texttt{AlzTrajectoryNet}) so that Model~2 (Black-Box MLP, $\lambda_{\mathrm{ODE}}=0$) and Model~3 (Composite PINN, $\lambda_{\mathrm{ODE}} > 0$) differ solely by the physics residual penalty. A 2-hidden-layer \texttt{Tanh} MLP ($9 \to 64 \to 64 \to 2$) predicts trajectory increments anchored exactly to each patient's Visit 1 scan via:
+\begin{equation}
+    \hat{V}(t) = V_0 + t\,\delta_V(x, t), \qquad \hat{C}(t) = C_0 + t\,\delta_C(x, t),
+\end{equation}
+guaranteeing hard initial-condition satisfaction at $t=0$ by construction. A parallel rate head ($8 \to 16 \to 2$ with \texttt{Tanh} and scaled \texttt{softplus} outputs, final bias initialized to $-2.0$) maps baseline covariates $x$ to strictly positive, patient-specific parameters $(k_v(x), k_c(x))$. Models are trained for 400 epochs using \texttt{AdamW} ($\mathrm{lr}=3\times 10^{-3}$, weight decay $10^{-4}$, seed $42+\mathrm{fold}$) on CUDA with a composite objective combining masked data MSE and autograd ODE residual loss evaluated over 30 uniform collocation points per training subject in $[0, 5.0]$\,yr:
+\begin{equation}
+\begin{aligned}
+    \mathcal{L} = \mathcal{L}_{\mathrm{data}}^{\mathrm{masked}} + \lambda_{\mathrm{ODE}}\,\mathbb{E}\bigg[
+    &\left(\frac{\partial \hat{V}}{\partial t} + k_v\max(\hat{V}-V_{\min},0)\right)^2 \\
+    &+ \left(\frac{\partial \hat{C}}{\partial t} + k_c\max(V_0-\hat{V},0)\max(\hat{C},0)\right)^2 \bigg].
+\end{aligned}
+\end{equation}
+
+\paragraph{Lambda Sensitivity and Main 5-Fold Comparison.}
+Table~\ref{tab:sweep} reports 5-fold unseen test performance across $\lambda_{\mathrm{ODE}} \in \{0, 1, 5, 10\}$. Adding the ODE residual sharply improves over the unconstrained Black-Box MLP ($\lambda_{\mathrm{ODE}} = 0$): at $\lambda_{\mathrm{ODE}} = 5.0$, overall \texttt{MMSE} MAE drops by $17.9\%$ ($1.59$ vs.\ $1.94$~pts), minority \textit{Converted} subgroup MAE improves by $16.1\%$ ($1.59$ vs.\ $1.89$~pts), biologically implausible brain-regrowth violations fall from $66.0\%$ to $47.3\%$, and bounds violations drop from $2.84\%$ to $0.20\%$. Increasing $\lambda_{\mathrm{ODE}}$ further to $10.0$ yields only marginal \texttt{MMSE} gains ($1.57$~pts) while slightly increasing regrowth violations ($49.3\%$), making $\lambda_{\mathrm{ODE}} = 5.0$ the best trade-off. The 3-parameter Pure ODE baseline remains slightly stronger on raw \texttt{nWBV} MAE ($0.0088$) and global \texttt{MMSE} MAE ($1.51$) due to its strictly monotonic prior under noisy short-horizon measurements.
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.25}
+\caption{Low-data sample efficiency across 5 folds (test \texttt{MMSE} MAE, 0--30 scale, and \texttt{nWBV} MAE).}
+\label{tab:lowdata}
+\vspace{0.3em}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Training Fraction} & \textbf{Pure ODE} & \textbf{MLP ($\lambda=0$)} & \textbf{PINN ($\lambda=5$)} \\ \midrule
+$30\%$ (36 subjects) --- MMSE & $1.51 \pm 0.41$ & $2.40 \pm 0.52$ & $1.63 \pm 0.41$ \\
+$60\%$ (72 subjects) --- MMSE & $1.50 \pm 0.41$ & $1.96 \pm 0.39$ & $1.57 \pm 0.43$ \\
+$100\%$ (120 subjects) --- MMSE & $1.51 \pm 0.40$ & $1.94 \pm 0.40$ & $1.59 \pm 0.41$ \\ \midrule
+$30\%$ (36 subjects) --- nWBV & $0.0090 \pm 0.0006$ & $0.0184 \pm 0.0039$ & $0.0154 \pm 0.0039$ \\
+$60\%$ (72 subjects) --- nWBV & $0.0088 \pm 0.0006$ & $0.0170 \pm 0.0026$ & $0.0132 \pm 0.0027$ \\
+$100\%$ (120 subjects) --- nWBV & $0.0088 \pm 0.0006$ & $0.0135 \pm 0.0005$ & $0.0121 \pm 0.0022$ \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Low-Data Efficiency and Statistical Significance.}
+As shown in Table~\ref{tab:lowdata} and Figure~\ref{fig:lowdata}, physics regularization provides its largest benefit in data-scarce regimes: at $30\%$ training data ($36$ subjects), the Composite PINN cuts \texttt{MMSE} MAE by $32.1\%$ relative to the MLP ($1.63$ vs.\ $2.40$~pts) and \texttt{nWBV} MAE from $0.0184$ to $0.0154$. Paired fold-level significance tests (Table~\ref{tab:stats}) confirm that the overall \texttt{MMSE} improvement is statistically significant under the paired $t$-test ($t = +3.34$, $p = 0.0290$; Wilcoxon $p = 0.0625$), while the reduction in brain-regrowth violations ($-18.67$ percentage points, $p = 0.0604$) and \textit{Converted} subgroup gains ($-0.30$~pts, $p = 0.3525$) show favorable but higher-variance trends due to the small cohort size ($n = 5$ folds, $14$ \textit{Converted} subjects).
+
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.25}
+\caption{Paired statistical significance tests across 5 folds (Black-Box MLP vs.\ Composite PINN, $\lambda_{\mathrm{ODE}}=5.0$). Negative mean differences favor the Composite PINN; paired $t$-statistics are computed as $\mathrm{MLP} - \mathrm{PINN}$.}
+\label{tab:stats}
+\vspace{0.3em}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Metric} & \textbf{Mean Diff.} & \textbf{$t$-stat} & \textbf{Paired $t$ $p$} & \textbf{Wilcoxon $p$} \\ \midrule
+\texttt{nWBV} MAE & $-0.0014$ & $+1.48$ & $0.2126$ & $0.1875$ \\
+\texttt{MMSE} MAE (pts) & $-0.3478$ & $+3.34$ & $\mathbf{0.0290}$ & $0.0625$ \\
+\textit{Converted} \texttt{MMSE} MAE (pts) & $-0.3046$ & $+1.05$ & $0.3525$ & $0.4375$ \\
+Brain Regrowth Violations (\%) & $-18.67$ & $+2.59$ & $0.0604$ & $0.1250$ \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\vspace{0.5em}
+\reportfigure{figures/fig2_patient_trajectories}
+\caption{Continuous 5-year biomarker forecasts versus observed MRI and \texttt{MMSE} visits for representative unseen \textit{Nondemented}, \textit{Converted}, and \textit{Demented} test patients.}
+\label{fig:trajectories}
+\vspace{0.5em}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\vspace{0.5em}
+\reportfigure{figures/fig3_low_data_benchmark}
+\caption{Sample efficiency curves comparing Pure ODE, Black-Box MLP, and Composite PINN ($\lambda_{\mathrm{ODE}}=5.0$) across 30\%, 60\%, and 100\% training cohort sizes.}
+\label{fig:lowdata}
+\vspace{0.5em}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\vspace{0.5em}
+\reportfigure{figures/fig4_subgroup_and_plausibility}
+\caption{(A) Follow-up \texttt{MMSE} MAE stratified by diagnostic subgroup on unseen test patients, and (B) sensitivity of brain-regrowth violations and \texttt{MMSE} MAE to the ODE residual weight $\lambda_{\mathrm{ODE}}$.}
+\label{fig:subgroup}
+\vspace{0.5em}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\vspace{0.5em}
+\reportfigure{figures/fig5_learned_rates_and_horizon}
+\caption{(A) Forecast \texttt{MMSE} MAE across short ($0$--$1.5$\,yr), medium ($1.5$--$3.0$\,yr), and long ($>3.0$\,yr) prediction horizons, and (B) group-blind atrophy rates $k_v(x)$ learned by the Composite PINN rate head.}
+\label{fig:rates}
+\vspace{0.5em}
+\end{figure}
+
+\section{Failure Modes, Trade-Offs, and Future Work}
+An honest reading of our results highlights four concrete trade-offs and limitations:
+\begin{enumerate}
+    \item \textbf{Pure ODE vs.\ PINN accuracy:} On a cohort as small and smooth as OASIS-2 (120 training patients, $\sim 5$\,yr window), the heavily constrained 3-parameter Pure ODE remains slightly stronger on raw \texttt{nWBV} MAE ($0.0088$ vs.\ $0.0121$) and global \texttt{MMSE} MAE ($1.51$ vs.\ $1.59$). This is expected: when measurement noise is high ($\pm 1$--$2$ pt \texttt{MMSE} test--retest jitter), a monotonic parametric prior resists overfitting better than an expressive neural backbone with a soft ODE penalty.
+    \item \textbf{Residual brain regrowth in the PINN:} Even at $\lambda_{\mathrm{ODE}}=5.0$, $47.3\%$ of dense test trajectories exhibit minor upward bumps ($\Delta\hat{V} > 10^{-4}$) because the ODE residual is enforced as a \textit{soft} penalty alongside noisy data MSE rather than a hard constraint.
+    \item \textbf{Zero initial-slope artifact:} Defining accumulated atrophy as $\Delta V(t) = V_0 - V(t)$ forces $\Delta V(0) = 0$ and thus $C'(0)=0$ even for already-\textit{Demented} subjects who suffered substantial pre-baseline atrophy. Replacing $V_0$ with a healthy age-matched reference $V_{\mathrm{healthy}}$ is a direct next extension.
+    \item \textbf{Small sample size and short horizon:} With only 150 subjects (14 \textit{Converted}), subgroup variance is wide ($\pm 0.89$ pts) and $V_{\min}$ is unidentifiable without longer follow-up (e.g., ADNI). Our next project extends this quantitative modeling workflow into stochastic chemical kinetics via an OpenMP-parallelized C++ Gillespie simulator.
+\end{enumerate}
+
+\section*{References}
+\begin{enumerate}
+    \item D.~S.~Marcus, A.~F.~Fotenos, J.~G.~Csernansky, J.~C.~Morris, and R.~L.~Buckner, ``Open access series of imaging studies: Longitudinal MRI data in nondemented and demented older adults,'' \textit{J.\ Cogn.\ Neurosci.}, vol.~22, no.~12, pp.~2677--2684, Dec.\ 2010.
+    \item L.~Singh and P.~Bojja, ``A comparison of multi-tier feature selection techniques for classifying Alzheimer's disease,'' \textit{IEEE Conference Proceedings}, 2025.
+    \item M.~Raissi, P.~Perdikaris, and G.~E.~Karniadakis, ``Physics-informed neural networks: A deep learning framework for solving forward and inverse problems involving nonlinear partial differential equations,'' \textit{J.\ Comput.\ Phys.}, vol.~378, pp.~686--707, 2019.
+    \item E.~Hairer, S.~P.~N{\o}rsett, and G.~Wanner, \textit{Solving Ordinary Differential Equations I: Nonstiff Problems}, 2nd ed.\ Springer, 1993.
+\end{enumerate}
+
+\end{document}
